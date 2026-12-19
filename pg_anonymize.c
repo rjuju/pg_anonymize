@@ -24,6 +24,7 @@
  */
 #include "postgres.h"
 
+#include "access/attmap.h"
 #include "access/genam.h"
 #if PG_VERSION_NUM >= 120000
 #include "access/relation.h"
@@ -154,7 +155,9 @@ static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 
 static void pgan_post_parse_analyze(ParseState *pstate, Query *query
-#if PG_VERSION_NUM >= 140000
+#if PG_VERSION_NUM >= 190000
+									, const JumbleState *jstate
+#elif PG_VERSION_NUM >= 140000
 									, JumbleState *jstate
 #endif
 									);
@@ -545,6 +548,14 @@ pgan_get_query_for_relid(Relation rel, List *attlist, bool is_copy)
 	TupleDesc	tupdesc;
 	StringInfoData select;
 	bool		first;
+	bool		from_only;
+
+	/*
+	 * We should generate a FROM ONLY query if it's a COPY statement, unless if
+	 * the target relation is a partitioned table.  Indeed pg19 added support
+	 * for COPY partitioned_table TO, which emits the data for all partitions.
+	 */
+	from_only = is_copy && rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE;;
 
 	/*
 	 * We only anonymize plain (possibly partitioned) relations and
@@ -555,9 +566,11 @@ pgan_get_query_for_relid(Relation rel, List *attlist, bool is_copy)
 		rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
 		return NULL;
 
+#if PG_VERSION_NUM < 190000
 	/* COPY isn't allowed for partitioned table. */
 	if (is_copy && rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 		return NULL;
+#endif
 
 	/* Fetch all the declared SECURITY LABEL on the relation. */
 	seclabels = pgan_get_rel_seclabels(rel);
@@ -604,7 +617,7 @@ pgan_get_query_for_relid(Relation rel, List *attlist, bool is_copy)
 
 	/* Finish building the query if we found any security label on the table. */
 	appendStringInfo(&select, " FROM%s %s.%s",
-					 (is_copy ? " ONLY" : ""),
+					 (from_only ? " ONLY" : ""),
 					 quote_identifier(get_namespace_name(RelationGetNamespace(rel))),
 					 quote_identifier(RelationGetRelationName(rel)));
 	return select.data;
@@ -938,7 +951,9 @@ pgan_is_role_anonymized(void)
  */
 static void
 pgan_post_parse_analyze(ParseState *pstate, Query *query
-#if PG_VERSION_NUM >= 140000
+#if PG_VERSION_NUM >= 190000
+		, const JumbleState *jstate
+#elif PG_VERSION_NUM >= 140000
 		, JumbleState *jstate
 #endif
 		)
